@@ -1,0 +1,406 @@
+#!/usr/bin/env bash
+# Pre-execution lint for ONE agent shell command. It rejects command shapes
+# that coding agents keep writing, each of which fails in a known way. The
+# command arrives on stdin (or --command STR). A rejection prints the rule, the
+# reason and the fix, so the agent can rewrite the command in the same turn.
+#
+# Why a check and not a rule in a prompt: prose rules in agent instructions did
+# not stop the same mistakes from coming back. A check at the point where the
+# command runs does.
+#
+# Callers:
+#   hooks/shell-lint.sh   the Claude Code PreToolUse hook (every Bash command)
+#   any other harness     pipe the command in and refuse to run it on exit 2
+#
+# Rules (id: what fails). [macos] rules run only when --platform is macos.
+#   spin-wait         read -t N < /dev/zero never waits; it burns a core
+#   heredoc-backticks an unquoted heredoc body with backticks runs them
+#   dquote-backticks  -m "...`x`..." / --body "...`x`..." runs x first
+#   jq-optional-call  jq 1.7 rejects f(...)?.x and (.a)?.b
+#   jq-escaped-quote  \" in a jq program means it was built double-quoted; a
+#                     tool-call transport layer can drop the backslash
+#   awk-match-array   BSD awk and mawk have no match(s, /re/, arr)
+#   printf-dash       printf '- x': a format that starts with - is an option
+#   mktemp-suffix     an X run that is not at the END of a mktemp template
+#                     never substitutes, so the second call fails
+#   home-root-scan    a scanner walks $HOME itself, or reads a macOS
+#                     privacy-protected folder; the walk can BLOCK on a prompt
+#   sed-inplace       [macos] sed -i needs an extension argument
+#   date-nanos        [macos] date has no %N (date +%s%3N prints ...3N)
+#   stat-local-zulu   [macos] stat -t '...Z' prints LOCAL time with a literal Z
+#   bin-path          [macos] /bin/sed, /bin/grep, /bin/mktemp ... do not exist
+#   seq-empty-range   [macos] seq 1 0 counts down, so a 0-iteration loop runs twice
+#   zsh-status        (--shell zsh) status is read-only in zsh
+#   zsh-mapfile       (--shell zsh) mapfile/readarray do not exist in zsh
+#   zsh-word-split    (--shell zsh) for x in $VAR does not split in zsh
+#   zsh-cond-flag-expansion  (--shell zsh) ${v:+--flag "$x"} stays ONE word
+#
+# Text inside a heredoc body is data, so only heredoc-backticks looks there.
+#
+# Escape hatch: put "shell-lint-ok: <reason>" anywhere in the command.
+# home-root-scan also honors "home-scan-ok: <reason>", the phrase the
+# no-home-root-scan hook uses.
+#
+# Skip single rules: AGENT_GUARDS_DISABLE=shell-lint:<rule>,shell-lint:<rule>
+# Platform: --platform macos|linux|auto (default auto, from uname), or
+# AGENT_GUARDS_PLATFORM.
+#
+# Usage:
+#   shell-lint [--shell bash|zsh] [--platform macos|linux|auto] [--command STR] [--quiet]
+#   shell-lint --list-rules
+# Exit: 0 pass, 2 rejected (message on stderr), 64 usage error.
+set -u
+
+shell_kind="bash"
+platform="${AGENT_GUARDS_PLATFORM:-auto}"
+command_text=""
+have_command=0
+quiet=0
+
+# Print the whole leading comment block, minus the shebang. Stop at the first
+# non-comment line, so the help text cannot go stale when the header grows.
+usage() {
+  awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
+}
+
+all_rules="spin-wait heredoc-backticks dquote-backticks jq-optional-call jq-escaped-quote
+awk-match-array printf-dash mktemp-suffix home-root-scan sed-inplace date-nanos
+stat-local-zulu bin-path seq-empty-range zsh-status zsh-mapfile zsh-word-split
+zsh-cond-flag-expansion"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --shell)
+      [ "$#" -ge 2 ] || { usage >&2; exit 64; }
+      shell_kind="$2"; shift 2 ;;
+    --platform)
+      [ "$#" -ge 2 ] || { usage >&2; exit 64; }
+      platform="$2"; shift 2 ;;
+    --command)
+      [ "$#" -ge 2 ] || { usage >&2; exit 64; }
+      command_text="$2"; have_command=1; shift 2 ;;
+    --quiet) quiet=1; shift ;;
+    --list-rules)
+      # shellcheck disable=SC2086  # word split on purpose
+      printf '%s\n' $all_rules
+      exit 0 ;;
+    -h|--help) usage; exit 0 ;;
+    *) usage >&2; exit 64 ;;
+  esac
+done
+
+case "$shell_kind" in
+  bash|zsh) ;;
+  *) echo "shell-lint: --shell must be bash or zsh" >&2; exit 64 ;;
+esac
+
+case "$platform" in
+  auto)
+    if [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then platform=macos; else platform=linux; fi ;;
+  macos|linux) ;;
+  *) echo "shell-lint: --platform must be macos, linux or auto" >&2; exit 64 ;;
+esac
+
+if [ "$have_command" -eq 0 ]; then
+  command_text="$(cat)"
+fi
+
+case "$command_text" in
+  *"shell-lint-ok:"*) exit 0 ;;
+esac
+
+home_scan_escaped=0
+case "$command_text" in
+  *"home-scan-ok:"*) home_scan_escaped=1 ;;
+esac
+
+skip_list=",$(printf '%s' "${AGENT_GUARDS_DISABLE:-}" | tr -d '[:space:]'),"
+rule_skipped() {
+  case "$skip_list" in *",shell-lint:$1,"*) return 0 ;; esac
+  return 1
+}
+
+rule_fix() {
+  case "$1" in
+    spin-wait) printf '%s\n' \
+      "read -t N < /dev/zero returns at once (zero bytes are always ready), so a wait loop spins one core." \
+      "Wait with: sleep 30 in a script, or run the command in the background and check it once per turn." ;;
+    heredoc-backticks) printf '%s\n' \
+      "An unquoted heredoc (<<EOF) runs \`...\` and \$(...) in its body. Markdown code spans become commands." \
+      "Quote the delimiter: cat > \"\$f\" <<'EOF' ... EOF, then pass the file (--body-file \"\$f\") or \"\$(cat \"\$f\")\"." ;;
+    dquote-backticks) printf '%s\n' \
+      "Backticks inside a double-quoted message argument run as commands before the CLI sees the text." \
+      "Write the text to a file with a quoted heredoc (<<'EOF'), then pass the file (-F \"\$f\", --body-file \"\$f\") or \"\$(cat \"\$f\")\". Or single-quote the text." ;;
+    jq-optional-call) printf '%s\n' \
+      "jq 1.7: '?' after a call or a parenthesis cannot take a .field (match(..)?.string fails to compile)." \
+      "Use: try (match(\"re\").string) catch \"\"   or   (capture(\"(?<p>re)\") // {}) | .p // \"\"" ;;
+    jq-escaped-quote) printf '%s\n' \
+      "A double-quoted jq program with an escaped string literal (\\\"...\\\" inside \\( ) or a plain (.field // \\\"-\\\")) can lose the backslash in transport (for example a JSON tool call), and jq gets a broken filter." \
+      "Single-quote the whole jq program instead: jq -r '.[] | [.name, .state, (.severity // \"-\")] | @tsv'" ;;
+    awk-match-array) printf '%s\n' \
+      "BSD awk (macOS) and mawk have no third match() argument; that is GNU awk only." \
+      "Use: sed -n 's/^KEY:[[:space:]]*//p' file | head -n 1   or   match(s, /re/) with substr(s, RSTART, RLENGTH)" ;;
+    printf-dash) printf '%s\n' \
+      "A printf format that starts with - is read as an option (bash: printf: --: invalid option)." \
+      "Use: printf '%s\\n' '- item'   or   printf -- '- item\\n'" ;;
+    mktemp-suffix) printf '%s\n' \
+      "mktemp substitutes a run of X's only at the END of the template. With anything after it (out.XXXXXX.json) BSD mktemp creates the literal name, so the first call succeeds and every later call fails 'File exists'; GNU mktemp refuses the template." \
+      "Put the X run last: f=\"\$(mktemp \"\${TMPDIR:-/tmp}/out.XXXXXX\")\"" \
+      "When the extension matters, take a directory: f=\"\$(mktemp -d \"\${TMPDIR:-/tmp}/out.XXXXXX\")/out.json\"" ;;
+    home-root-scan) printf '%s\n' \
+      "On macOS, \$HOME/Desktop, \$HOME/Documents, \$HOME/Downloads and the Photos library are privacy-protected. A walk of them raises a privacy prompt and BLOCKS until a person clicks it, so an unattended run looks hung." \
+      "Name the root you actually need: find \"\$HOME/code\" -maxdepth 4 -name '<what>'" \
+      "If you truly need the whole tree, prune the protected folders and say why: find \"\$HOME\" -maxdepth 4 \\( -path \"\$HOME/Desktop\" -o -path \"\$HOME/Documents\" -o -path \"\$HOME/Downloads\" -o -path \"\$HOME/Pictures\" -o -path \"\$HOME/Movies\" -o -path \"\$HOME/Music\" -o -path \"\$HOME/Library\" \\) -prune -o -print 2>/dev/null   # home-scan-ok: <reason>" ;;
+    sed-inplace) printf '%s\n' \
+      "macOS sed -i takes the NEXT word as a backup extension, so sed -i 's/a/b/' f fails." \
+      "Use: sed -i '' 's/a/b/' f   or   sed -i.bak 's/a/b/' f (works on GNU sed too)" ;;
+    date-nanos) printf '%s\n' \
+      "macOS (BSD) date has no %N, so date +%s%3N prints a literal N and the arithmetic fails." \
+      "Use: gdate +%s%3N (GNU coreutils), python3 -c 'import time; print(int(time.time()*1000))', or date +%s for whole seconds." ;;
+    stat-local-zulu) printf '%s\n' \
+      "In a BSD stat -t format, %F and %T render LOCAL time and a trailing Z is a LITERAL character. The value looks like UTC, parses and sorts cleanly, and is off by your UTC offset." \
+      "To compare ages, never format: age_s=\$(( \$(date +%s) - \$(stat -f %m -- \"\$f\") ))" \
+      "For a readable UTC stamp: date -u -r \"\$(stat -f %m -- \"\$f\")\" +%FT%TZ   (TZ=UTC on the same line also passes)" ;;
+    bin-path) printf '%s\n' \
+      "macOS keeps sed, grep, awk, find, mktemp and similar tools in /usr/bin, not /bin." \
+      "Call the tool by name or use /usr/bin/<tool>. Temp files: mktemp \"\$TMPDIR/x.XXXXXX\"" ;;
+    seq-empty-range) printf '%s\n' \
+      "On macOS, seq 1 0 prints '1' then '0' (BSD seq counts down when first > last), so for i in \$(seq 1 \"\$n\") runs TWICE when n is 0." \
+      "Use the C-style loop, which has no empty-range case: for ((i = 1; i <= n; i++)); do ...; done" ;;
+    zsh-status) printf '%s\n' \
+      "zsh makes status a read-only special variable (the same as \$?)." \
+      "Use another name: rc, pr_state, ci_state." ;;
+    zsh-mapfile) printf '%s\n' \
+      "mapfile and readarray are bash builtins; zsh does not have them." \
+      "Use: while IFS= read -r line; do ...; done < \"\$file\"" ;;
+    zsh-word-split) printf '%s\n' \
+      "zsh does not word-split: an unquoted \$VAR in a for-list is ONE word, so the loop runs once over the whole string (bash would split it)." \
+      "Use an array: FILES=(a b c); for x in \"\${FILES[@]}\"; do ...; done -- or a line reader: printf '%s\n' \"\$VAR\" | while IFS= read -r x; do ...; done" ;;
+    zsh-cond-flag-expansion) printf '%s\n' \
+      "zsh does not word-split: \${var:+--flag \"\$val\"} keeps the flag and the value as ONE word, so the CLI sees one argument '--flag value' and reports an unknown option, or silently ignores it. bash splits it into two words." \
+      "Build the arguments in an array: args=(); [ -n \"\$val\" ] && args+=(--flag \"\$val\"); cmd \"\${args[@]}\"" ;;
+  esac
+}
+
+reject() {
+  local id="$1" line="$2"
+  rule_skipped "$id" && return 0
+  if [ "$quiet" -eq 0 ]; then
+    {
+      echo "shell-lint: REJECTED rule=$id (the command did not run)"
+      echo "  line: ${line:0:200}"
+      rule_fix "$id" | sed 's/^/  /'
+      echo "  Rewrite the command and run it again."
+      echo "  Escape hatch, only when the shape is intended: add '# shell-lint-ok: <reason>'."
+    } >&2
+  fi
+  exit 2
+}
+
+# Regexes. Kept in variables so bash does not re-parse the quoting.
+re_heredoc_start='(^|[^<])<<(-?)[[:space:]]*(["'"'"'\\]?)([A-Za-z_][A-Za-z0-9_.-]*)'
+re_spin='(^|[^[:alnum:]_])read[[:space:]][^;|&]*-[[:alpha:]]*t[^;|&]*<[[:space:]]*/dev/zero'
+re_spin_b='/dev/zero[^;|&]*(^|[^[:alnum:]_])read[[:space:]][^;|&]*-[[:alpha:]]*t'
+re_dquote_backticks='(^|[[:space:]])(-m|--(body|title|message|note|summary|description|reason|comment|text|evidence))[= ]"[^"]*`'
+re_jq_word='(^|[^[:alnum:]_-])jq([[:space:]]|$)'
+re_jq_optional_call='\)\?\.[[:alpha:]_\["]'
+# Any \"...\" pair in a jq program means the program was built double-quoted
+# at the shell level (a single-quoted program never needs to escape a quote).
+re_jq_escaped_quote='\\"[^"\\]*\\"'
+re_awk_word='(^|[^[:alnum:]_-])awk([[:space:]]|$)'
+re_awk_match='match\([^,()]*,[[:space:]]*/([^/]|\\/)*/[[:space:]]*,[[:space:]]*[[:alpha:]_]'
+q="'"
+re_sed_inplace='(^|[^[:alnum:]_-])sed[[:space:]]+(-[[:alpha:]]+[[:space:]]+)*-i[[:space:]]+([^'"$q"'"[:space:]-]|'"$q"'[^'"$q"']|"[^"]|-e[[:space:]]|-E[[:space:]])'
+re_printf_dash='(^|[;&|({[:space:]])printf[[:space:]]+["'"'"']-'
+# A template whose X run is followed by another template character. Scoped to
+# mktemp's own argument token: the leading class cannot cross a space or a
+# quote, and the trailing class excludes shell punctuation, so a template that
+# ENDS in X's inside $( ) is not a false positive. The tool name is written as
+# mk[t]emp in comments so this line does not describe a call.
+re_mktemp_suffix='(^|[^[:alnum:]_-])mktemp([[:space:]]+-[^[:space:]]+)*[[:space:]]+["'"'"']?[^[:space:]"'"'"'`]*XXX+[^[:space:]"'"'"'`(){}|&;<>X]'
+re_bin_path='(^|[^[:alnum:]_./-])/bin/(mk[t]emp|sed|grep|egrep|awk|find|xargs|sort|uniq|head|tail|wc|tr|cut|jq|env|dirname|basename|timeout|readlink|stat)([^[:alnum:]_-]|$)'
+re_date_nanos='(^|[^[:alnum:]_-])date[[:space:]][^;|&]*%[0-9]*N'
+# stat-local-zulu: a stat call whose -t format ends in a literal Z. The char
+# before that Z must not be %, because %Z is a real conversion (the zone name).
+# TZ=UTC anywhere on the line makes the value correct, so it is excluded.
+re_stat_word='(^|[^[:alnum:]_-])stat([[:space:]]|$)'
+re_stat_zulu_fmt="-t[[:space:]]+('[^']*[^%']Z'|\"[^\"]*[^%\"]Z\")"
+re_tz_utc='(^|[^[:alnum:]_-])TZ=(UTC|utc|Etc/UTC)([[:space:]]|$)'
+re_zsh_status='(^|;|&&|[|][|]|[({]|(^|[^[:alnum:]_])(do|then|else|export|local|typeset|declare))[[:space:]]*status=|(^|[^[:alnum:]_])read[[:space:]]+(-[[:alpha:]]+[[:space:]]+)*([[:alpha:]_][[:alnum:]_]*[[:space:]]+)*status([[:space:]]|;|$)|(^|[^[:alnum:]_])(local|typeset|declare|integer)[[:space:]]+(-[[:alpha:]]+[[:space:]]+)*status([=[:space:]]|$)|(^|[^[:alnum:]_$])for[[:space:]]+status[[:space:]]+in([[:space:]]|$)'
+re_zsh_mapfile='(^|[;&|({[:space:]])(mapfile|readarray)[[:space:]]'
+# `for x in $VAR` / `for x in ${VAR}`: an unquoted bare scalar expansion that
+# ends the for-list. Does NOT match "${ARR[@]}", $(...), `...`, or "$VAR".
+re_zsh_word_split='(^|[^[:alnum:]_])for[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]+in[[:space:]]+\$\{?[A-Za-z_][A-Za-z0-9_]*\}?([[:space:]]|;|$)'
+# ${name:+--flag "$val"} or ${name:-...}: the conditional word composes a flag
+# token and a double-quoted variable. A single short flag with no quoted value
+# (${v:+-x}) is one word in both shells and is not this hazard.
+re_zsh_cond_flag_expansion='\$\{[A-Za-z_][A-Za-z0-9_]*:[+-][[:space:]]*--?[A-Za-z][A-Za-z0-9_-]*[[:space:]]+"\$\{?[A-Za-z_][A-Za-z0-9_]*\}?[^}]*"'
+
+# home-root-scan: normalize $HOME / ${HOME} / ~ to the real home path (as text,
+# not by expanding anything), so a scanner pointed at any written form of the
+# home root matches one regex. Mirrors hooks/no-home-root-scan.sh.
+home="${HOME:-}"
+normalize_home_line() {
+  local line="$1"
+  [ -n "$home" ] || { printf '%s' "$line"; return; }
+  printf '%s' "$line" | sed \
+    -e "s#\${HOME}#$home#g" -e "s#\$HOME#$home#g" -e "s#~/#$home/#g" \
+    -e "s#\([[:space:]]\)~\([[:space:]]\)#\1$home\2#g" \
+    -e "s#\([[:space:]]\)~\$#\1$home#" \
+    -e "s#^~\([[:space:]/]\)#$home\1#" -e "s#^~\$#$home#"
+}
+re_home_scanner_words='(find|fd|du|ncdu|tree|rg|ag|grep|ls|wc|shasum)'
+# A command starts at line start, after a separator (;&|(), after && / ||, or
+# right after a shell keyword (do/then/else/elif) that always begins a new
+# command: `while ...; do find "$HOME" ...; done`.
+re_home_anchor='(^|[;&|(]|&& |\| |(^|[^[:alnum:]_])(do|then|else|elif)[[:space:]])'
+# The home token's quotes must BALANCE. An optional quote on each side would
+# also accept an unbalanced opening quote, so a quoted REGEX PATTERN that only
+# contains the home path (grep -nE '$HOME|needle' a.sh) would read as a path.
+re_home_token="(\"${home}\"|'${home}'|${home})"
+
+# find puts the path BEFORE its flags; du/ls/rg/grep put flags before the path.
+# Allow optional flags on EITHER side of the (optionally quoted) home token.
+re_home_root_scan="${re_home_anchor}[[:space:]]*(sudo[[:space:]]+)?(time[[:space:]]+)?${re_home_scanner_words}([[:space:]]+-[^[:space:]]+)*[[:space:]]+${re_home_token}([[:space:]]+-[^[:space:]]+)*([[:space:]]|[;&|)]|/\\*|\$)"
+# grep/rg/ag take their pattern POSITIONALLY, so `grep -rn needle "$HOME"` puts
+# one non-flag token between the scanner and the path. Exactly ONE such token is
+# allowed, and only for the pattern-taking scanners.
+re_home_pattern_scanners='(rg|ag|grep|egrep|fgrep)'
+re_home_pattern_arg="(\"[^\"]*\"|'[^']*'|[^-[:space:]][^[:space:]]*)"
+re_home_root_scan_pattern="${re_home_anchor}[[:space:]]*(sudo[[:space:]]+)?(time[[:space:]]+)?${re_home_pattern_scanners}([[:space:]]+-[^[:space:]]+)*[[:space:]]+${re_home_pattern_arg}[[:space:]]+${re_home_token}([[:space:]]+-[^[:space:]]+)*([[:space:]]|[;&|)]|/\*|$)"
+
+re_home_protected="${home}/(Desktop|Documents|Downloads|Pictures|Movies|Music)"
+
+re_seq_empty_range='(^|[^[:alnum:]_])for[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]+in[[:space:]]+\$\(seq[[:space:]]+[^)]*\$[^)]*\)'
+
+check_command_line() {
+  local line="$1"
+  if [[ $line =~ $re_spin ]] || [[ $line =~ $re_spin_b ]]; then
+    reject spin-wait "$line"
+  fi
+  if [[ $line =~ $re_dquote_backticks ]]; then
+    reject dquote-backticks "$line"
+  fi
+  if [[ $line =~ $re_jq_word ]]; then
+    if [[ $line =~ $re_jq_optional_call ]]; then
+      reject jq-optional-call "$line"
+    fi
+    if [[ $line =~ $re_jq_escaped_quote ]]; then
+      reject jq-escaped-quote "$line"
+    fi
+  fi
+  if [[ $line =~ $re_awk_word ]] && [[ $line =~ $re_awk_match ]]; then
+    reject awk-match-array "$line"
+  fi
+  if [[ $line =~ $re_printf_dash ]]; then
+    reject printf-dash "$line"
+  fi
+  if [[ $line =~ $re_mktemp_suffix ]]; then
+    reject mktemp-suffix "$line"
+  fi
+  if [ "$platform" = macos ]; then
+    if [[ $line =~ $re_sed_inplace ]]; then
+      reject sed-inplace "$line"
+    fi
+    if [[ $line =~ $re_date_nanos ]]; then
+      reject date-nanos "$line"
+    fi
+    if [[ $line =~ $re_stat_word ]] && [[ $line =~ $re_stat_zulu_fmt ]] \
+       && ! [[ $line =~ $re_tz_utc ]]; then
+      reject stat-local-zulu "$line"
+    fi
+    if [[ $line =~ $re_bin_path ]]; then
+      reject bin-path "$line"
+    fi
+    if [[ $line =~ $re_seq_empty_range ]]; then
+      reject seq-empty-range "$line"
+    fi
+  fi
+  if [ "$shell_kind" = zsh ]; then
+    if [[ $line =~ $re_zsh_status ]]; then
+      reject zsh-status "$line"
+    fi
+    if [[ $line =~ $re_zsh_mapfile ]]; then
+      reject zsh-mapfile "$line"
+    fi
+    if [[ $line =~ $re_zsh_word_split ]]; then
+      reject zsh-word-split "$line"
+    fi
+    if [[ $line =~ $re_zsh_cond_flag_expansion ]]; then
+      reject zsh-cond-flag-expansion "$line"
+    fi
+  fi
+  if [ -n "$home" ] && [ "$home_scan_escaped" -eq 0 ]; then
+    local hline
+    hline="$(normalize_home_line "$line")"
+    if [[ $hline =~ $re_home_root_scan ]] \
+      || [[ $hline =~ $re_home_root_scan_pattern ]] \
+      || [[ $hline =~ $re_home_protected ]]; then
+      reject home-root-scan "$line"
+    fi
+  fi
+}
+
+# Queue of pending heredocs opened on the current command line.
+# Each entry: "<strip-tabs 0|1>:<quoted 0|1>:<delimiter>".
+pending=()
+in_body=0
+body_strip=0
+body_quoted=0
+body_delim=""
+body_start_line=""
+
+queue_heredocs() {
+  local rest="$1" strip quoted delim
+  while [[ $rest =~ $re_heredoc_start ]]; do
+    strip=0; [ "${BASH_REMATCH[2]}" = "-" ] && strip=1
+    quoted=0; [ -n "${BASH_REMATCH[3]}" ] && quoted=1
+    delim="${BASH_REMATCH[4]}"
+    pending+=("$strip:$quoted:$delim")
+    rest="${rest#*"${BASH_REMATCH[0]}"}"
+  done
+}
+
+open_next_body() {
+  local entry="${pending[0]}"
+  if [ "${#pending[@]}" -gt 1 ]; then
+    pending=("${pending[@]:1}")
+  else
+    pending=()
+  fi
+  body_strip="${entry%%:*}"
+  entry="${entry#*:}"
+  body_quoted="${entry%%:*}"
+  body_delim="${entry#*:}"
+  in_body=1
+}
+
+while IFS= read -r line || [ -n "$line" ]; do
+  if [ "$in_body" -eq 1 ]; then
+    probe="$line"
+    if [ "$body_strip" = 1 ]; then
+      probe="${probe#"${probe%%[!$'\t']*}"}"
+    fi
+    if [ "$probe" = "$body_delim" ]; then
+      in_body=0
+      if [ "${#pending[@]}" -gt 0 ]; then
+        open_next_body
+      fi
+      continue
+    fi
+    if [ "$body_quoted" = 0 ]; then
+      case "$line" in
+        *'`'*) reject heredoc-backticks "$body_start_line" ;;
+      esac
+    fi
+    continue
+  fi
+  check_command_line "$line"
+  queue_heredocs "$line"
+  if [ "${#pending[@]}" -gt 0 ]; then
+    body_start_line="$line"
+    open_next_body
+  fi
+done <<< "$command_text"
+
+exit 0

@@ -1,0 +1,11 @@
+{
+  "name": "agent-guards",
+  "version": "0.1.0",
+  "description": "PreToolUse guards that stop known-bad shell commands before they run (home-root walks, unbounded workspace walks, merged JSON streams, self-matching scratch globs, portability traps), the json-capture / json-get / locate-file helpers, and the diagram, eli5, incident-analysis, wait-merge, review-doc and fix-it skills.",
+  "author": {
+    "name": "agent-guards maintainers"
+  },
+  "repository": "https://github.com/EdgeVector/agent-guards",
+  "license": "Apache-2.0",
+  "keywords": ["hooks", "guards", "shell", "lint", "skills"]
+}

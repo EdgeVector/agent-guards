@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# Run a command that prints machine-readable JSON, keep stdout and stderr in
+# separate files, then report what landed.
+#
+# Why: `<cmd> --json >out.json 2>&1` followed by a parser reading out.json
+# puts a warning or progress line at byte 1 of the parser input, and jq fails
+# with "Invalid numeric literal". The unsafe-inline-json guard denies that
+# shape. Writing the `>file 2>errfile` plumbing by hand on every call is the
+# friction that makes agents reach for the merged form, so one call replaces it.
+#
+#   json-capture <outfile> [--] <cmd> [args...]
+#
+# stdout goes to <outfile>, stderr to <outfile>.err, and one status line goes
+# to stdout so the transcript shows what happened. The exit status is the
+# command's own, so `||` and `set -e` behave as if the command ran bare.
+#
+# The outfile comes first because a trailing outfile cannot be told apart from
+# a trailing command argument.
+set -u
+
+usage() {
+  cat <<'USAGE'
+usage: json-capture <outfile> [--] <cmd> [args...]
+
+  stdout -> <outfile>          (clean JSON, safe to parse)
+  stderr -> <outfile>.err      (warnings, progress, diagnostics)
+
+Exits with the wrapped command's exit status.
+
+  json-capture "$TMPDIR/prs.json" -- gh pr list --json number,title
+  jq -r '.[].title' "$TMPDIR/prs.json"
+USAGE
+}
+
+# Asking for help is not an error, and it must be answered before the arity
+# check, because `--help` is one argument.
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+esac
+
+[ "$#" -ge 2 ] || { usage >&2; exit 2; }
+
+out="$1"
+shift
+[ "${1:-}" = "--" ] && shift
+[ "$#" -ge 1 ] || { usage >&2; exit 2; }
+
+err="$out.err"
+
+out_dir="$(dirname "$out")"
+if [ ! -d "$out_dir" ]; then
+  printf 'json-capture: no such directory: %s\n' "$out_dir" >&2
+  exit 2
+fi
+
+# The whole point of the helper: two destinations, never merged.
+"$@" >"$out" 2>"$err"
+rc=$?
+
+bytes=0
+[ -f "$out" ] && bytes="$(wc -c <"$out" | tr -d '[:space:]')"
+err_bytes=0
+[ -f "$err" ] && err_bytes="$(wc -c <"$err" | tr -d '[:space:]')"
+
+# Report whether the captured stdout actually parses. An exit-0 command that
+# wrote nothing (or wrote a prompt) is the failure to surface now, not at the
+# parser three statements later.
+valid=unknown
+if command -v jq >/dev/null 2>&1; then
+  if [ "$bytes" -gt 0 ] && jq -e . "$out" >/dev/null 2>&1; then
+    valid=yes
+  else
+    valid=no
+  fi
+elif command -v python3 >/dev/null 2>&1; then
+  if [ "$bytes" -gt 0 ] && python3 -I -m json.tool "$out" >/dev/null 2>&1; then
+    valid=yes
+  else
+    valid=no
+  fi
+fi
+
+printf 'json-capture rc=%s json=%s bytes=%s out=%s stderr_bytes=%s err=%s\n' \
+  "$rc" "$valid" "$bytes" "$out" "$err_bytes" "$err"
+
+if [ "$valid" = "no" ] && [ "$err_bytes" -gt 0 ]; then
+  printf 'json-capture: stdout did not parse as JSON; first stderr line: %s\n' \
+    "$(head -n 1 "$err")" >&2
+fi
+
+exit "$rc"

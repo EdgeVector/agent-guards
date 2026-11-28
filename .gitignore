@@ -1,0 +1,9 @@
+# Generated output stays outside Git.
+**/__pycache__/
+*.pyc
+*.log
+*.log.gz
+*.stdout
+*.stderr
+/.evidence/
+.DS_Store

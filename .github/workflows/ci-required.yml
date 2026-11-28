@@ -1,0 +1,100 @@
+# Required check for main. Lint only: shell syntax, shellcheck, Python
+# compile, JSON validity of the plugin files, and no machine-specific paths.
+name: ci-required
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  merge_group:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-required-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  ci-required:
+    name: ci-required
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install shellcheck
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck jq
+          shellcheck --version
+
+      - name: List shell and Python files
+        run: |
+          : > "$RUNNER_TEMP/shell-files"
+          : > "$RUNNER_TEMP/python-files"
+          while IFS= read -r f; do
+            first="$(head -n 1 "$f" || true)"
+            case "$f:$first" in
+              *.sh:*|*:'#!'*bash*|*:'#!'*/sh) printf '%s\n' "$f" >> "$RUNNER_TEMP/shell-files" ;;
+              *.py:*|*:'#!'*python*) printf '%s\n' "$f" >> "$RUNNER_TEMP/python-files" ;;
+            esac
+          done < <(git ls-files)
+          echo "shell:"; cat "$RUNNER_TEMP/shell-files"
+          echo "python:"; cat "$RUNNER_TEMP/python-files"
+          [ -s "$RUNNER_TEMP/shell-files" ]
+
+      - name: bash -n
+        run: |
+          rc=0
+          while IFS= read -r f; do
+            bash -n "$f" || { echo "::error file=$f::bash -n failed"; rc=1; }
+          done < "$RUNNER_TEMP/shell-files"
+          exit "$rc"
+
+      - name: shellcheck
+        run: |
+          xargs -d '\n' shellcheck --severity=warning < "$RUNNER_TEMP/shell-files"
+
+      - name: python3 -m py_compile
+        run: |
+          rc=0
+          while IFS= read -r f; do
+            python3 -m py_compile "$f" || { echo "::error file=$f::py_compile failed"; rc=1; }
+          done < "$RUNNER_TEMP/python-files"
+          exit "$rc"
+
+      - name: JSON validity of plugin files
+        run: |
+          rc=0
+          for f in .claude-plugin/marketplace.json .claude-plugin/plugin.json hooks/hooks.json; do
+            jq empty "$f" || { echo "::error file=$f::invalid JSON"; rc=1; }
+          done
+          jq -e '.name and .owner.name and (.plugins | length > 0)' .claude-plugin/marketplace.json >/dev/null \
+            || { echo "::error::marketplace.json lacks name, owner.name or plugins"; rc=1; }
+          jq -e '.name' .claude-plugin/plugin.json >/dev/null \
+            || { echo "::error::plugin.json lacks name"; rc=1; }
+          # Every hook command must point at a file that exists in the repo.
+          while IFS= read -r p; do
+            [ -x "$p" ] || { echo "::error::hook script missing or not executable: $p"; rc=1; }
+          done < <(jq -r '.hooks[][].hooks[].command' hooks/hooks.json | sed -e 's#^"${CLAUDE_PLUGIN_ROOT}"/##')
+          # Every skill needs SKILL.md with name and description frontmatter.
+          for d in skills/*/; do
+            s="$d/SKILL.md"
+            head -n 1 "$s" | grep -qx -- '---' || { echo "::error file=$s::no frontmatter"; rc=1; }
+            grep -q '^name: ' "$s" || { echo "::error file=$s::no name"; rc=1; }
+            grep -q '^description:' "$s" || { echo "::error file=$s::no description"; rc=1; }
+          done
+          exit "$rc"
+
+      - name: No machine-specific home paths
+        run: |
+          # The bracket keeps this line from matching itself.
+          if git grep -nE '/Us[e]rs/|/ho[m]e/[a-z][a-z0-9_-]+/' -- . ; then
+            echo "::error::machine-specific home path found"
+            exit 1
+          fi

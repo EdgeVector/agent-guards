@@ -1,0 +1,14 @@
+{
+  "name": "agent-guards",
+  "description": "Shell guards, JSON helpers and working skills for AI coding agents.",
+  "owner": {
+    "name": "agent-guards maintainers"
+  },
+  "plugins": [
+    {
+      "name": "agent-guards",
+      "source": "./",
+      "description": "PreToolUse guards that stop known-bad shell commands before they run, three small helpers, and six working skills."
+    }
+  ]
+}
