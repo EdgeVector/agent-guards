@@ -94,9 +94,6 @@ claude plugin marketplace add EdgeVector/agent-guards
 claude plugin install agent-guards@agent-guards
 ```
 
-The repository is private for now, so the clone uses your own git
-credentials for GitHub.
-
 ### Codex, OpenCode, Factory and other harnesses
 
 ```bash
