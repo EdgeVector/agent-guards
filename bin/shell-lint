@@ -23,8 +23,8 @@
 #   printf-dash       printf '- x': a format that starts with - is an option
 #   mktemp-suffix     an X run that is not at the END of a mktemp template
 #                     never substitutes, so the second call fails
-#   home-root-scan    a scanner walks $HOME itself, or reads a macOS
-#                     privacy-protected folder; the walk can BLOCK on a prompt
+#   home-root-scan    a scanner walks /, an ancestor of $HOME, or $HOME itself,
+#                     or reads a macOS privacy-protected folder; blocks on TCC
 #   sed-inplace       [macos] sed -i needs an extension argument
 #   date-nanos        [macos] date has no %N (date +%s%3N prints ...3N)
 #   stat-local-zulu   [macos] stat -t '...Z' prints LOCAL time with a literal Z
@@ -148,8 +148,8 @@ rule_fix() {
       "Put the X run last: f=\"\$(mktemp \"\${TMPDIR:-/tmp}/out.XXXXXX\")\"" \
       "When the extension matters, take a directory: f=\"\$(mktemp -d \"\${TMPDIR:-/tmp}/out.XXXXXX\")/out.json\"" ;;
     home-root-scan) printf '%s\n' \
-      "On macOS, \$HOME/Desktop, \$HOME/Documents, \$HOME/Downloads and the Photos library are privacy-protected. A walk of them raises a privacy prompt and BLOCKS until a person clicks it, so an unattended run looks hung." \
-      "Name the root you actually need: find \"\$HOME/code\" -maxdepth 4 -name '<what>'" \
+      "On macOS, \$HOME/Desktop, \$HOME/Documents, \$HOME/Downloads and the Photos library are privacy-protected. Walking /, an ancestor of \$HOME, or \$HOME itself steps into them, raises TCC privacy prompts, and BLOCKS unattended runs." \
+      "Name the code or package-cache root you actually need: find \"\$HOME/code\" -maxdepth 4 -name '<what>' or find \"\${CARGO_HOME:-\$HOME/.cargo}/registry/src\" -maxdepth 4 -name '<what>'" \
       "If you truly need the whole tree, prune the protected folders and say why: find \"\$HOME\" -maxdepth 4 \\( -path \"\$HOME/Desktop\" -o -path \"\$HOME/Documents\" -o -path \"\$HOME/Downloads\" -o -path \"\$HOME/Pictures\" -o -path \"\$HOME/Movies\" -o -path \"\$HOME/Music\" -o -path \"\$HOME/Library\" \\) -prune -o -print 2>/dev/null   # home-scan-ok: <reason>" ;;
     sed-inplace) printf '%s\n' \
       "macOS sed -i takes the NEXT word as a backup extension, so sed -i 's/a/b/' f fails." \
@@ -240,36 +240,62 @@ re_zsh_cond_flag_expansion='\$\{[A-Za-z_][A-Za-z0-9_]*:[+-][[:space:]]*--?[A-Za-
 # not by expanding anything), so a scanner pointed at any written form of the
 # home root matches one regex. Mirrors hooks/no-home-root-scan.sh.
 home="${HOME:-}"
+home="${home%/}"
+escape_ere() {
+  printf '%s' "$1" | sed -e 's/[][\.*^$+?(){}|]/\\&/g'
+}
 normalize_home_line() {
   local line="$1"
   [ -n "$home" ] || { printf '%s' "$line"; return; }
   printf '%s' "$line" | sed \
     -e "s#\${HOME}#$home#g" -e "s#\$HOME#$home#g" -e "s#~/#$home/#g" \
+    -e "s#\"~\"#\"$home\"#g" -e "s#'~'#'$home'#g" \
     -e "s#\([[:space:]]\)~\([[:space:]]\)#\1$home\2#g" \
     -e "s#\([[:space:]]\)~\$#\1$home#" \
     -e "s#^~\([[:space:]/]\)#$home\1#" -e "s#^~\$#$home#"
 }
-re_home_scanner_words='(find|fd|du|ncdu|tree|rg|ag|grep|ls|wc|shasum)'
+re_home_scanner_words='(find|bfs|fd|du|ncdu|tree|rg|ag|grep|ls|wc|shasum)'
 # A command starts at line start, after a separator (;&|(), after && / ||, or
 # right after a shell keyword (do/then/else/elif) that always begins a new
 # command: `while ...; do find "$HOME" ...; done`.
 re_home_anchor='(^|[;&|(]|&& |\| |(^|[^[:alnum:]_])(do|then|else|elif)[[:space:]])'
+home_esc="$(escape_ere "$home")"
 # The home token's quotes must BALANCE. An optional quote on each side would
 # also accept an unbalanced opening quote, so a quoted REGEX PATTERN that only
 # contains the home path (grep -nE '$HOME|needle' a.sh) would read as a path.
-re_home_token="(\"${home}\"|'${home}'|${home})"
+re_home_token="(\"${home_esc}/?\"|'${home_esc}/?'|${home_esc}/?)"
+
+# Strict ancestors of $HOME (parent dir(s) up to `/`), computed dynamically so
+# no machine-specific paths appear in source.
+anc_core="/+|/\\."
+cur_anc="$home"
+while [ -n "$cur_anc" ] && [ "$cur_anc" != "/" ]; do
+  cur_anc="$(dirname "$cur_anc")"
+  [ -n "$cur_anc" ] || break
+  if [ "$cur_anc" != "/" ]; then
+    cur_anc_esc="$(escape_ere "$cur_anc")"
+    anc_core="${anc_core}|${cur_anc_esc}(/+|/\\.)?"
+  fi
+done
+re_anc_token="(\"(${anc_core})\"|'(${anc_core})'|(${anc_core}))"
+re_anc_walk_scanners='(find|bfs|fd|du|ncdu|tree|rg|ag)'
+re_anc_pat_scanners='(fd|rg|ag)'
 
 # find puts the path BEFORE its flags; du/ls/rg/grep put flags before the path.
 # Allow optional flags on EITHER side of the (optionally quoted) home token.
 re_home_root_scan="${re_home_anchor}[[:space:]]*(sudo[[:space:]]+)?(time[[:space:]]+)?${re_home_scanner_words}([[:space:]]+-[^[:space:]]+)*[[:space:]]+${re_home_token}([[:space:]]+-[^[:space:]]+)*([[:space:]]|[;&|)]|/\\*|\$)"
-# grep/rg/ag take their pattern POSITIONALLY, so `grep -rn needle "$HOME"` puts
-# one non-flag token between the scanner and the path. Exactly ONE such token is
-# allowed, and only for the pattern-taking scanners.
-re_home_pattern_scanners='(rg|ag|grep|egrep|fgrep)'
+# grep/rg/ag/fd take their pattern POSITIONALLY, so `grep -rn needle "$HOME"` puts
+# one non-flag token between the scanner and the path.
+re_home_pattern_scanners='(fd|rg|ag|grep|egrep|fgrep)'
 re_home_pattern_arg="(\"[^\"]*\"|'[^']*'|[^-[:space:]][^[:space:]]*)"
-re_home_root_scan_pattern="${re_home_anchor}[[:space:]]*(sudo[[:space:]]+)?(time[[:space:]]+)?${re_home_pattern_scanners}([[:space:]]+-[^[:space:]]+)*[[:space:]]+${re_home_pattern_arg}[[:space:]]+${re_home_token}([[:space:]]+-[^[:space:]]+)*([[:space:]]|[;&|)]|/\*|$)"
+re_home_root_scan_pattern="${re_home_anchor}[[:space:]]*(sudo[[:space:]]+)?(time[[:space:]]+)?${re_home_pattern_scanners}([[:space:]]+-[^[:space:]]+)*[[:space:]]+${re_home_pattern_arg}([[:space:]]+-[^[:space:]]+)*[[:space:]]+${re_home_token}([[:space:]]+-[^[:space:]]+)*([[:space:]]|[;&|)]|/\*|$)"
 
-re_home_protected="${home}/(Desktop|Documents|Downloads|Pictures|Movies|Music)"
+re_anc_root_scan="${re_home_anchor}[[:space:]]*(sudo[[:space:]]+)?(time[[:space:]]+)?${re_anc_walk_scanners}([[:space:]]+-[^[:space:]]+)*[[:space:]]+${re_anc_token}([[:space:]]+-[^[:space:]]+)*([[:space:]]|[;&|)]|$)"
+re_anc_root_scan_pattern="${re_home_anchor}[[:space:]]*(sudo[[:space:]]+)?(time[[:space:]]+)?${re_anc_pat_scanners}([[:space:]]+-[^[:space:]]+)*[[:space:]]+${re_home_pattern_arg}([[:space:]]+-[^[:space:]]+)*[[:space:]]+${re_anc_token}([[:space:]]+-[^[:space:]]+)*([[:space:]]|[;&|)]|$)"
+re_anc_grep_scan="${re_home_anchor}[[:space:]]*(sudo[[:space:]]+)?(time[[:space:]]+)?(/usr/bin/)?e?grep([[:space:]]+-[^[:space:]]+)*[[:space:]]+(--recursive|-[a-zA-Z]*[rR][a-zA-Z]*)([[:space:]]+-[^[:space:]]+)*[[:space:]]+${re_home_pattern_arg}([[:space:]]+-[^[:space:]]+)*[[:space:]]+${re_anc_token}([[:space:]]|[;&|)]|$)"
+re_anc_ls_scan="${re_home_anchor}[[:space:]]*(sudo[[:space:]]+)?(time[[:space:]]+)?ls([[:space:]]+-[^[:space:]]+)*[[:space:]]+-[a-zA-Z]*R[a-zA-Z]*([[:space:]]+-[^[:space:]]+)*[[:space:]]+${re_anc_token}([[:space:]]|[;&|)]|$)"
+
+re_home_protected="${home_esc}/(Desktop|Documents|Downloads|Pictures|Movies|Music)"
 
 re_seq_empty_range='(^|[^[:alnum:]_])for[[:space:]]+[A-Za-z_][A-Za-z0-9_]*[[:space:]]+in[[:space:]]+\$\(seq[[:space:]]+[^)]*\$[^)]*\)'
 
@@ -335,6 +361,10 @@ check_command_line() {
     hline="$(normalize_home_line "$line")"
     if [[ $hline =~ $re_home_root_scan ]] \
       || [[ $hline =~ $re_home_root_scan_pattern ]] \
+      || [[ $hline =~ $re_anc_root_scan ]] \
+      || [[ $hline =~ $re_anc_root_scan_pattern ]] \
+      || [[ $hline =~ $re_anc_grep_scan ]] \
+      || [[ $hline =~ $re_anc_ls_scan ]] \
       || [[ $hline =~ $re_home_protected ]]; then
       reject home-root-scan "$line"
     fi
