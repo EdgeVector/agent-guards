@@ -192,7 +192,7 @@ probe_blank="$(normalize "$blanked")"
 # Recursive grep is included because grep has no depth flag at all; the
 # bounded form is `rg --max-depth N` or a bounded `find`. rg itself is not
 # matched.
-scanner_re='(^|[[:space:]])(sudo[[:space:]]+)?(time[[:space:]]+)?((find|fd|tree)[[:space:]]|(/usr/bin/)?e?grep[[:space:]]+(--recursive|-[a-zA-Z]*[rR][a-zA-Z]*)[[:space:]])'
+scanner_re='(^|[[:space:]])(sudo[[:space:]]+)?(time[[:space:]]+)?((find|bfs|fd|tree)[[:space:]]|(/usr/bin/)?e?grep[[:space:]]+(--recursive|-[a-zA-Z]*[rR][a-zA-Z]*)[[:space:]])'
 roots_re="(^|[[:space:]])(${roots_alt})/?([[:space:]]|\$)"
 depth_re='-maxdepth|--max-depth|(^|[[:space:]])-(d|L)[[:space:]]*[0-9]'
 

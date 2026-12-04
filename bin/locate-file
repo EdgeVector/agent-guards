@@ -80,7 +80,12 @@ def is_home_root(path: Path) -> bool:
         home_resolved = home.resolve()
     except OSError:
         home_resolved = home
-    return resolved == home_resolved or path == home
+    return (
+        resolved == home_resolved
+        or resolved in home_resolved.parents
+        or path == home
+        or path in home.parents
+    )
 
 
 def bounded_walk(root: Path, name: str, maxdepth: int, deadline: float, found: list[Path], want_all: bool) -> tuple[int, bool]:
@@ -152,8 +157,8 @@ def main(argv: list[str]) -> int:
         for raw in args.root:
             root = expand(raw)
             if is_home_root(root):
-                print(f"locate-file: refusing the home directory as a root: {root}", file=sys.stderr)
-                print("Name the workspace root you need, e.g. ~/code/myapp.", file=sys.stderr)
+                print(f"locate-file: refusing {root} (home directory or an ancestor above it)", file=sys.stderr)
+                print("Name the workspace or package-cache root you need, e.g. ~/code/myapp or ~/.cargo/registry/src.", file=sys.stderr)
                 return 2
             if not root.is_dir():
                 summary["checked"]["roots"].append({"path": str(root), "exists": False})
